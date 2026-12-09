@@ -34,6 +34,8 @@ jobs:
     - name: build
       run: |
         docker run --rm -v ${{ github.workspace }}:/workspace -w /workspace quay.io/pypa/manylinux2014_x86_64 /bin/bash -c "mkdir -p build && cd build && cmake .. && cmake --build . -j 4"
+    - name: command-line tests (no GPU required)
+      run: python3 tests/test_cli.py ./build/vkpeak
 
   macos:
     runs-on: macos-15-intel
