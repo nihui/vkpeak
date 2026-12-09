@@ -84,6 +84,104 @@ Available scenario names:
 
 For the 6-bit scenarios, `fp6-matrix` means E2M3 and `bf6-matrix` means E3M2. OCP names both encodings FP6; `bf6` is used here as a convenient range-oriented counterpart to `fp6`.
 
+### Continuous load
+
+Use `--loop` to repeat any scenario or list of scenarios without restarting
+vkpeak. `all`, or omitting the scenario list, selects the full benchmark suite:
+
+```shell
+./vkpeak --loop 0 fp32-vec4
+./vkpeak --loop 0 fp16-vec4
+./vkpeak --loop 0 fp32-vec4,fp16-vec4
+./vkpeak --loop 0 fp32-vec4,copy-d2d
+./vkpeak --loop 0 all
+./vkpeak --loop 0
+```
+
+Each selected compute scenario calibrates once. The loop then alternates through
+the supplied order (the standard benchmark order for `all`), running one cached
+compute dispatch or one full copy benchmark per turn. Duplicate names are run
+only once per round. Compute scenarios reuse their cached pipeline and output
+buffer without recompilation. The
+single- or dual-accumulator variant is chosen from each scenario's last calibration
+pair. Compute submissions wait on Vulkan fences, allowing the CPU to sleep rather
+than busy-poll. Copy scenarios instead rerun the original benchmark routine,
+including its allocations, host-side work, internal repetitions and sleeps.
+Progress, including per-scenario iteration counts, is printed approximately every
+five seconds, between turns. Each compute scenario retains its own buffer and
+allocator, so selecting more compute scenarios increases GPU memory allocation (not
+necessarily memory bandwidth usage). Cached buffer sizes are capped according to
+the selected scenario count to leave memory headroom for copy tests and other
+device users.
+Stop with Ctrl+C (SIGINT) or SIGTERM; shutdown waits for the current dispatch or
+copy pass to finish before releasing Vulkan resources.
+
+For a timed run, add `--duration` in seconds (fractional values are accepted):
+
+```shell
+./vkpeak --loop --duration 60 0 fp32-vec4
+./vkpeak --loop --duration 60 0 fp32-vec4,fp16-vec4
+```
+
+The shared duration starts **after all compute scenarios finish calibration**, and is
+checked between turns. The total run includes calibration and may exceed the
+requested loop duration by one compute dispatch or one full copy benchmark; the
+final round may be incomplete. Alternation gives each scenario the same number of
+turns per completed round, not necessarily equal GPU time. Without
+`--duration`, the loop runs until interrupted or an error.
+Options may appear before or after the positional arguments. Existing one-shot
+benchmark commands are unchanged; `--help` lists the available options.
+
+Unsupported compute scenarios are reported and skipped so `all` can run on GPUs
+with different feature sets. A list with no supported scenarios, allocation or
+calibration failures, and Vulkan execution failures return a nonzero exit status.
+
+#### Choosing scenarios for GPU-utilization-focused measurements
+
+For sustained GPU compute utilization with minimal CPU overhead, prefer cached
+arithmetic scenarios such as `fp32-vec4` and `fp16-vec4` (when supported):
+
+```shell
+./vkpeak --loop 0 fp32-vec4,fp16-vec4
+```
+
+Pipeline and buffer caching avoids repeated shader compilation and calibration
+between turns. These kernels do register-heavy arithmetic rather than streaming
+input buffers, so they are useful for isolating compute load with low memory
+bandwidth demand. Actual utilization and CPU overhead depend on the device and
+driver; caching does not itself guarantee saturation or eliminate memory traffic.
+
+`all` and mixed lists remain valid, but they exercise different bottlenecks:
+`copy-h2h` loads host memory and the CPU, `copy-h2d`/`copy-d2h` exercise host/device
+transfers, and `copy-d2d` stresses device memory bandwidth. Because copy scenarios
+rerun their existing routines instead of using the compute cache, they can add
+CPU overhead and GPU-load gaps. They are not the recommended selection when the
+goal is sustained compute utilization with the least CPU/bandwidth interference.
+
+The scalar/vector arithmetic kernels do their inner-loop calculations in
+registers and write a result at the end, making them suitable for compute-heavy,
+low-bandwidth load. Memory traffic is **not zero**. Loop mode is a load generator,
+not a correctness/error-checking test. Compute scores are peak calibration results;
+copy scores are reported for each repeated benchmark, not sustained aggregate
+throughput. Monitor temperatures
+and power when running sustained loads.
+
+### Testing the command line
+
+After building, run the standard-library Python tests:
+
+```shell
+python3 tests/test_cli.py ./build/vkpeak
+```
+
+These tests do not require a GPU. To include real-GPU one-shot, timed-loop and
+signal-shutdown tests, including full-suite calibration (about three minutes,
+depending on the GPU), use:
+
+```shell
+VKPEAK_TEST_GPU=1 python3 tests/test_cli.py ./build/vkpeak
+```
+
 If you encounter a crash or error, try upgrading your GPU driver:
 
 - Intel: https://downloadcenter.intel.com/product/80939/Graphics-Drivers

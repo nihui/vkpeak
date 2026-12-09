@@ -6,9 +6,25 @@
 #include <mat.h>
 
 #include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <csignal>
 #include <limits>
+#include <memory>
 #include <set>
 #include <vector>
+
+static volatile std::sig_atomic_t stop_requested = 0;
+
+static void request_stop(int)
+{
+    stop_requested = 1;
+}
+
+static double loop_time_ms()
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 #define REPEAT_1(...) #__VA_ARGS__
 #define REPEAT_2(...) REPEAT_1(__VA_ARGS__) REPEAT_1(__VA_ARGS__)
@@ -1797,7 +1813,107 @@ static bool has_cooperative_matrix_type(const ncnn::GpuInfo& info, VkComponentTy
     return false;
 }
 
-static double vkpeak(int device_id, int storage_type, int arithmetic_type, int packing_type)
+struct benchmark_loop_state
+{
+    explicit benchmark_loop_state(const char* name = 0)
+        : name(name), vkdev(0), allocator(0), staging_allocator(0), bindings(1), iterations(0), is_copy(false), unsupported(false), from_type(0), to_type(0), buffer_limit_mb(512)
+    {
+    }
+
+    ~benchmark_loop_state()
+    {
+        pipeline.reset();
+        bindings.clear();
+        if (staging_allocator)
+            vkdev->reclaim_staging_allocator(staging_allocator);
+        if (allocator)
+            vkdev->reclaim_blob_allocator(allocator);
+    }
+
+    benchmark_loop_state(const benchmark_loop_state&) = delete;
+    benchmark_loop_state& operator=(const benchmark_loop_state&) = delete;
+
+    const char* name;
+    ncnn::VulkanDevice* vkdev;
+    ncnn::VkAllocator* allocator;
+    ncnn::VkAllocator* staging_allocator;
+    std::unique_ptr<ncnn::Pipeline> pipeline;
+    std::vector<ncnn::VkMat> bindings;
+    ncnn::VkMat dispatcher;
+    unsigned long long iterations;
+    bool is_copy;
+    bool unsupported;
+    int from_type;
+    int to_type;
+    int buffer_limit_mb;
+};
+
+static double vkpeak_copy(int device_id, int from_type, int to_type);
+
+static void print_loop_progress(const char* label, double elapsed, unsigned long long iterations, const std::vector<std::unique_ptr<benchmark_loop_state> >& states)
+{
+    fprintf(stderr, "%s: %.1f seconds, %llu iterations", label, elapsed / 1000, iterations);
+    for (size_t i = 0; i < states.size(); i++)
+        fprintf(stderr, " %s=%llu", states[i]->name, states[i]->iterations);
+    fprintf(stderr, "\n");
+}
+
+static int run_benchmark_loop(int device_id, const std::vector<std::unique_ptr<benchmark_loop_state> >& states, double duration)
+{
+    fprintf(stderr, "Loop started after calibration (%zu scenarios); Ctrl+C to stop.\n", states.size());
+    const double start = loop_time_ms();
+    double last_report = start;
+    unsigned long long iterations = 0;
+    size_t next = 0;
+    const std::vector<ncnn::vk_constant_type> constants;
+    while (!stop_requested)
+    {
+        if (duration > 0 && loop_time_ms() - start >= duration * 1000)
+            break;
+
+        benchmark_loop_state& state = *states[next];
+        if (state.is_copy)
+        {
+            // Copy scenarios retain their original benchmark behavior, including
+            // allocation, host work and any sleeps, on every turn.
+            const double score = vkpeak_copy(device_id, state.from_type, state.to_type);
+            if (stop_requested)
+                break;
+            if (score <= 0)
+            {
+                fprintf(stderr, "Loop failed while running %s\n", state.name);
+                return -1;
+            }
+            fprintf(stdout, "%-12s = %.2f GBPS\n", state.name, score);
+            fflush(stdout);
+        }
+        else
+        {
+            ncnn::VkCompute cmd(state.vkdev);
+            cmd.record_pipeline(state.pipeline.get(), state.bindings, constants, state.dispatcher);
+            // ncnn waits on a Vulkan fence, rather than busy-polling the CPU.
+            if (cmd.submit_and_wait() != 0)
+            {
+                fprintf(stderr, "Loop failed while running %s\n", state.name);
+                return -1;
+            }
+        }
+        state.iterations++;
+        iterations++;
+        next = (next + 1) % states.size();
+
+        const double end = loop_time_ms();
+        if (end - last_report >= 5000)
+        {
+            print_loop_progress("Loop", end - start, iterations, states);
+            last_report = end;
+        }
+    }
+    print_loop_progress("Loop stopped", loop_time_ms() - start, iterations, states);
+    return 0;
+}
+
+static double vkpeak(int device_id, int storage_type, int arithmetic_type, int packing_type, benchmark_loop_state* loop_state = 0)
 {
     ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(device_id);
 
@@ -1805,6 +1921,9 @@ static double vkpeak(int device_id, int storage_type, int arithmetic_type, int p
     {
         return 0;
     }
+
+    if (loop_state)
+        loop_state->unsupported = true;
 
     if (!vkdev->info.support_fp16_storage() && storage_type == 1)
     {
@@ -1903,6 +2022,9 @@ static double vkpeak(int device_id, int storage_type, int arithmetic_type, int p
         return 0;
     }
 
+    if (loop_state)
+        loop_state->unsupported = false;
+
     ncnn::Option opt;
     opt.use_vulkan_compute = true;
     opt.use_fp16_packed = storage_type == 1;
@@ -1911,8 +2033,16 @@ static double vkpeak(int device_id, int storage_type, int arithmetic_type, int p
 
     ncnn::VkAllocator* allocator = vkdev->acquire_blob_allocator();
 
+    // Release buffers before returning their allocator to the device, including
+    // on unsupported matrix types or interrupted/failed calibration.
+    benchmark_loop_state resources;
+    resources.vkdev = vkdev;
+    resources.allocator = allocator;
+
     // reuse c storage, max 512M
     int buffer_size = std::min((int)(vkdev->get_heap_budget() / 8), 512) * 1024 * 1024;
+    if (loop_state)
+        buffer_size = std::min(buffer_size, loop_state->buffer_limit_mb * 1024 * 1024);
     if (vkdev->info.type() == 1)
     {
         // max 128M for integrated gpu
@@ -1927,6 +2057,8 @@ static double vkpeak(int device_id, int storage_type, int arithmetic_type, int p
     }
 
     ncnn::VkMat c(buffer_size, (size_t)1u, 1, allocator);
+    if (c.empty())
+        return 0;
 
     int elemsize;
     if (storage_type == 0 || storage_type == 3)
@@ -2308,6 +2440,8 @@ static double vkpeak(int device_id, int storage_type, int arithmetic_type, int p
         if (!mnk_found)
         {
             // no supported component type
+            if (loop_state)
+                loop_state->unsupported = true;
             return 0;
         }
     }
@@ -2332,13 +2466,15 @@ static double vkpeak(int device_id, int storage_type, int arithmetic_type, int p
     bool rerun = true;
 
     // prepare storage
-    while (rerun)
+    while (rerun && !stop_requested)
     {
         rerun = false;
 
         // setup pipeline
-        ncnn::Pipeline pipeline(vkdev);
-        ncnn::Pipeline pipeline_dual(vkdev);
+        std::unique_ptr<ncnn::Pipeline> pipeline_owner(new ncnn::Pipeline(vkdev));
+        std::unique_ptr<ncnn::Pipeline> pipeline_dual_owner(new ncnn::Pipeline(vkdev));
+        ncnn::Pipeline& pipeline = *pipeline_owner;
+        ncnn::Pipeline& pipeline_dual = *pipeline_dual_owner;
         {
             if (arithmetic_type == 10 || arithmetic_type == 11 || arithmetic_type == 12)
             {
@@ -2567,14 +2703,14 @@ static double vkpeak(int device_id, int storage_type, int arithmetic_type, int p
             int ret1 = pipeline_dual.create(spirv_dual.data(), spirv_dual.size() * 4, specializations);
             if (ret0 != 0 || ret1 != 0)
             {
-                vkdev->reclaim_blob_allocator(allocator);
                 return 0;
             }
         }
 
         const int cmd_loop = 6;
+        bool use_dual = false;
 
-        for (int i = 0; i < cmd_loop; i++)
+        for (int i = 0; i < cmd_loop && !stop_requested; i++)
         {
             // encode command
             ncnn::VkCompute cmd(vkdev);
@@ -2600,7 +2736,6 @@ static double vkpeak(int device_id, int storage_type, int arithmetic_type, int p
                 int ret = cmd.submit_and_wait();
                 if (ret != 0)
                 {
-                    vkdev->reclaim_blob_allocator(allocator);
                     return 0;
                 }
 
@@ -2628,7 +2763,6 @@ static double vkpeak(int device_id, int storage_type, int arithmetic_type, int p
                 ret = cmd_dual.submit_and_wait();
                 if (ret != 0)
                 {
-                    vkdev->reclaim_blob_allocator(allocator);
                     return 0;
                 }
 
@@ -2685,6 +2819,7 @@ static double vkpeak(int device_id, int storage_type, int arithmetic_type, int p
                     gflops_dual = mac / time_dual / 1000000;
                 }
 
+                use_dual = gflops_dual > gflops;
                 gflops = std::max(gflops, gflops_dual);
 
                 // fprintf(stderr, "%f gflops\n", gflops);
@@ -2693,9 +2828,21 @@ static double vkpeak(int device_id, int storage_type, int arithmetic_type, int p
                     max_gflops = gflops;
             }
         }
-    }
 
-    vkdev->reclaim_blob_allocator(allocator);
+        if (loop_state && !rerun && !stop_requested)
+        {
+            // Retain the chosen pipeline, buffer and allocator for round-robin
+            // dispatch after every selected scenario has calibrated once.
+            loop_state->vkdev = vkdev;
+            loop_state->allocator = allocator;
+            resources.allocator = 0;
+            loop_state->pipeline.reset(use_dual ? pipeline_dual_owner.release() : pipeline_owner.release());
+            loop_state->bindings[0] = c;
+            loop_state->dispatcher.w = invocation_count;
+            loop_state->dispatcher.h = 1;
+            loop_state->dispatcher.c = 1;
+        }
+    }
 
     return max_gflops;
 }
@@ -2716,6 +2863,10 @@ static double vkpeak_copy(int device_id, int from_type, int to_type)
 
     ncnn::VkAllocator* staging_allocator = vkdev->acquire_staging_allocator();
     ncnn::VkAllocator* allocator = vkdev->acquire_blob_allocator();
+    benchmark_loop_state resources;
+    resources.vkdev = vkdev;
+    resources.allocator = allocator;
+    resources.staging_allocator = staging_allocator;
 
     opt.blob_vkallocator = allocator;
     opt.workspace_vkallocator = allocator;
@@ -2744,15 +2895,19 @@ static double vkpeak_copy(int device_id, int from_type, int to_type)
     {
         ncnn::Mat a(1, buffer_size, 1);
         ncnn::Mat b(1, buffer_size, 1);
+        if (a.empty() || b.empty())
+            return 0;
 
         const int cmd_loop = 10;
 
-        for (int i = 0; i < cmd_loop; i++)
+        for (int i = 0; i < cmd_loop && !stop_requested; i++)
         {
             // reset cache
             memset(a, 0, buffer_size);
 
             ncnn::sleep(100);
+            if (stop_requested)
+                break;
 
             // time this
             double t0 = ncnn::get_current_time();
@@ -2775,19 +2930,23 @@ static double vkpeak_copy(int device_id, int from_type, int to_type)
     {
         ncnn::VkMat devbuf(1, buffer_size, 1, staging_allocator);
         ncnn::Mat hostbuf(1, buffer_size, 1);
+        if (devbuf.empty() || hostbuf.empty())
+            return 0;
 
         void* devptr = devbuf.mapped_ptr();
         void* hostptr = hostbuf.data;
 
         const int cmd_loop = 10;
 
-        for (int i = 0; i < cmd_loop; i++)
+        for (int i = 0; i < cmd_loop && !stop_requested; i++)
         {
             // reset cache
             memset(hostptr, 0, buffer_size);
             staging_allocator->invalidate(devbuf.data);
 
             ncnn::sleep(100);
+            if (stop_requested)
+                break;
 
             // time this
             double t0 = ncnn::get_current_time();
@@ -2812,19 +2971,23 @@ static double vkpeak_copy(int device_id, int from_type, int to_type)
     {
         ncnn::VkMat devbuf(1, buffer_size, 1, staging_allocator);
         ncnn::Mat hostbuf(1, buffer_size, 1);
+        if (devbuf.empty() || hostbuf.empty())
+            return 0;
 
         void* devptr = devbuf.mapped_ptr();
         void* hostptr = hostbuf.data;
 
         const int cmd_loop = 10;
 
-        for (int i = 0; i < cmd_loop; i++)
+        for (int i = 0; i < cmd_loop && !stop_requested; i++)
         {
             // reset cache
             staging_allocator->flush(devbuf.data);
             memset(hostptr, 0, buffer_size);
 
             ncnn::sleep(100);
+            if (stop_requested)
+                break;
 
             // time this
             double t0 = ncnn::get_current_time();
@@ -2849,10 +3012,12 @@ static double vkpeak_copy(int device_id, int from_type, int to_type)
     {
         ncnn::VkMat a(1, buffer_size, 1, allocator);
         ncnn::VkMat b(1, buffer_size, 1, allocator);
+        if (a.empty() || b.empty())
+            return 0;
 
         const int cmd_loop = 50;
 
-        for (int i = 0; i < cmd_loop; i++)
+        for (int i = 0; i < cmd_loop && !stop_requested; i++)
         {
             // encode command
             ncnn::VkCompute cmd(vkdev);
@@ -2865,8 +3030,6 @@ static double vkpeak_copy(int device_id, int from_type, int to_type)
             int ret = cmd.submit_and_wait();
             if (ret != 0)
             {
-                vkdev->reclaim_staging_allocator(staging_allocator);
-                vkdev->reclaim_blob_allocator(allocator);
                 return 0;
             }
 
@@ -2882,9 +3045,6 @@ static double vkpeak_copy(int device_id, int from_type, int to_type)
                 max_gbps = gbps;
         }
     }
-
-    vkdev->reclaim_staging_allocator(staging_allocator);
-    vkdev->reclaim_blob_allocator(allocator);
 
     return max_gbps;
 }
@@ -2990,7 +3150,10 @@ static void print_available_scenarios(const benchmark_scenario_t* scenarios, siz
 static void print_usage(const char* prog, const benchmark_scenario_t* scenarios, size_t scenario_count)
 {
     fprintf(stderr, "Usage: %s [device_id] [scenario|scenario1,scenario2,...]\n", prog);
-    fprintf(stderr, "       %s [scenario|scenario1,scenario2,...]\n", prog);
+    fprintf(stderr, "       %s --loop [--duration seconds] [device_id] [scenario|scenario1,scenario2,...]\n", prog);
+    fprintf(stderr, "  --loop              Repeat selected scenarios until Ctrl+C (default: all)\n");
+    fprintf(stderr, "  --duration seconds  Limit shared loop time after all calibration (positive, finite seconds)\n");
+    fprintf(stderr, "  --help              Print this help\n");
     print_available_scenarios(scenarios, scenario_count);
 }
 
@@ -3046,19 +3209,60 @@ int main(int argc, char** argv)
     };
     const size_t scenario_count = sizeof(scenarios) / sizeof(scenarios[0]);
 
-    if (argc > 3)
+    bool loop_mode = false;
+    double duration = 0;
+    bool duration_set = false;
+    int positional_argc = 1;
+    for (int i = 1; i < argc; i++)
     {
-        print_usage(argv[0], scenarios, scenario_count);
+        if (strcmp(argv[i], "--help") == 0)
+        {
+            print_usage(argv[0], scenarios, scenario_count);
+            return 0;
+        }
+        if (strcmp(argv[i], "--loop") == 0)
+        {
+            loop_mode = true;
+        }
+        else if (strcmp(argv[i], "--duration") == 0)
+        {
+            if (duration_set || i + 1 == argc)
+            {
+                fprintf(stderr, "--duration requires one positive, finite number of seconds\n");
+                return -1;
+            }
+            char* endptr = 0;
+            errno = 0;
+            duration = strtod(argv[++i], &endptr);
+            if (errno == ERANGE || endptr == argv[i] || *endptr != '\0' || !std::isfinite(duration) || duration <= 0 || duration > std::numeric_limits<double>::max() / 1000)
+            {
+                fprintf(stderr, "Invalid --duration: %s\n", argv[i]);
+                return -1;
+            }
+            duration_set = true;
+        }
+        else if (strncmp(argv[i], "--", 2) == 0)
+        {
+            fprintf(stderr, "Unknown option %s\n", argv[i]);
+            print_usage(argv[0], scenarios, scenario_count);
+            return -1;
+        }
+        else
+        {
+            argv[positional_argc++] = argv[i];
+        }
+    }
+    argc = positional_argc;
+
+    if (duration_set && !loop_mode)
+    {
+        fprintf(stderr, "--duration requires --loop\n");
         return -1;
     }
 
-    ncnn::create_gpu_instance();
-
-    const int gpu_count = ncnn::get_gpu_count();
-    if (gpu_count == 0)
+    if (argc > 3)
     {
-        fprintf(stderr, "No vulkan device\n");
-        ncnn::destroy_gpu_instance();
+        print_usage(argv[0], scenarios, scenario_count);
         return -1;
     }
 
@@ -3076,7 +3280,6 @@ int main(int argc, char** argv)
             if (errno == ERANGE || parsed_device_id < std::numeric_limits<int>::min() || parsed_device_id > std::numeric_limits<int>::max())
             {
                 fprintf(stderr, "Invalid device_id %s\n", argv[1]);
-                ncnn::destroy_gpu_instance();
                 return -1;
             }
 
@@ -3094,30 +3297,13 @@ int main(int argc, char** argv)
             {
                 /* extra, invalid arguments supplied; program cannot continue */
                 print_usage(argv[0], scenarios, scenario_count);
-                ncnn::destroy_gpu_instance();
                 return -1;
             }
         }
     }
 
-    if (device_id < 0 || device_id >= gpu_count)
-    {
-        fprintf(stderr, "No vulkan device for %d\n", device_id);
-        fprintf(stderr, "Available devices:\n");
-
-        for (int i = 0; i < gpu_count; i++)
-        {
-            fprintf(stderr, "%d = %s\n", i, ncnn::get_gpu_info(i).device_name());
-        }
-
-        ncnn::destroy_gpu_instance();
-        return -1;
-    }
-
-    fprintf(stderr, "device       = %s\n", ncnn::get_gpu_info(device_id).device_name());
-    fprintf(stderr, "driver       = %s\n", get_gpu_driver_info(device_id).c_str());
-
     std::set<std::string> selected_scenarios;
+    std::vector<size_t> loop_scenario_indices;
     if (scenario_arg_ptr)
     {
         std::string scenario_arg = scenario_arg_ptr;
@@ -3139,7 +3325,6 @@ int main(int argc, char** argv)
             {
                 fprintf(stderr, "Invalid scenario list\n");
                 print_available_scenarios(scenarios, scenario_count);
-                ncnn::destroy_gpu_instance();
                 return -1;
             }
 
@@ -3148,11 +3333,13 @@ int main(int argc, char** argv)
                 const std::string& scenario_name = parsed_scenarios[i];
 
                 bool found = false;
+                size_t scenario_index = 0;
                 for (size_t j = 0; j < scenario_count; j++)
                 {
                     if (scenario_name == scenarios[j].name)
                     {
                         found = true;
+                        scenario_index = j;
                         break;
                     }
                 }
@@ -3161,27 +3348,114 @@ int main(int argc, char** argv)
                 {
                     fprintf(stderr, "Unknown scenario %s\n", scenario_name.c_str());
                     print_available_scenarios(scenarios, scenario_count);
-                    ncnn::destroy_gpu_instance();
                     return -1;
                 }
 
-                selected_scenarios.insert(scenario_name);
+                if (selected_scenarios.insert(scenario_name).second)
+                    loop_scenario_indices.push_back(scenario_index);
             }
         }
     }
 
-    fprintf(stderr, "\n");
-    for (size_t i = 0; i < scenario_count; i++)
+    if (loop_mode)
     {
-        const benchmark_scenario_t& scenario = scenarios[i];
+        if (loop_scenario_indices.empty())
+        {
+            for (size_t i = 0; i < scenario_count; i++)
+                loop_scenario_indices.push_back(i);
+        }
+        std::signal(SIGINT, request_stop);
+        std::signal(SIGTERM, request_stop);
+    }
+
+    ncnn::create_gpu_instance();
+    const int gpu_count = ncnn::get_gpu_count();
+    if (gpu_count == 0)
+    {
+        fprintf(stderr, "No vulkan device\n");
+        ncnn::destroy_gpu_instance();
+        return -1;
+    }
+    if (device_id < 0 || device_id >= gpu_count)
+    {
+        fprintf(stderr, "No vulkan device for %d\n", device_id);
+        fprintf(stderr, "Available devices:\n");
+        for (int i = 0; i < gpu_count; i++)
+        {
+            fprintf(stderr, "%d = %s\n", i, ncnn::get_gpu_info(i).device_name());
+        }
+        ncnn::destroy_gpu_instance();
+        return -1;
+    }
+
+    fprintf(stderr, "device       = %s\n", ncnn::get_gpu_info(device_id).device_name());
+    fprintf(stderr, "driver       = %s\n", get_gpu_driver_info(device_id).c_str());
+    fprintf(stderr, "\n");
+    int exit_code = 0;
+    std::vector<std::unique_ptr<benchmark_loop_state> > loop_states;
+    const size_t run_count = loop_mode ? loop_scenario_indices.size() : scenario_count;
+    for (size_t i = 0; i < run_count && !stop_requested; i++)
+    {
+        const benchmark_scenario_t& scenario = scenarios[loop_mode ? loop_scenario_indices[i] : i];
         if (!selected_scenarios.empty() && selected_scenarios.count(scenario.name) == 0)
             continue;
 
-        const double score = scenario.is_copy ? vkpeak_copy(device_id, scenario.arg0, scenario.arg1) : vkpeak(device_id, scenario.arg0, scenario.arg1, scenario.arg2);
+        std::unique_ptr<benchmark_loop_state> state;
+        if (loop_mode)
+        {
+            state.reset(new benchmark_loop_state(scenario.name));
+            // Reserve headroom for uncached copy tests and other device users
+            // instead of retaining up to 512 MiB for every scenario in "all".
+            const uint32_t budget_mb = ncnn::get_gpu_device(device_id)->get_heap_budget();
+            state->buffer_limit_mb = std::min(512, std::max(1, (int)(budget_mb / (2 * run_count))));
+            if (scenario.is_copy)
+            {
+                state->is_copy = true;
+                state->from_type = scenario.arg0;
+                state->to_type = scenario.arg1;
+                loop_states.push_back(std::move(state));
+                continue;
+            }
+            fprintf(stderr, "Calibrating %s...\n", scenario.name);
+        }
+        const double score = scenario.is_copy ? vkpeak_copy(device_id, scenario.arg0, scenario.arg1) : vkpeak(device_id, scenario.arg0, scenario.arg1, scenario.arg2, state.get());
         fprintf(stdout, "%-12s = %.2f %s\n", scenario.name, score, scenario.unit);
+        fflush(stdout);
+        if (loop_mode && !stop_requested)
+        {
+            if (state->unsupported)
+            {
+                fprintf(stderr, "Skipping unsupported scenario %s\n", scenario.name);
+                continue;
+            }
+            if (score <= 0 || !state->pipeline)
+            {
+                fprintf(stderr, "Loop failed: %s calibration or Vulkan execution failed\n", scenario.name);
+                exit_code = -1;
+                break;
+            }
+            loop_states.push_back(std::move(state));
+        }
+        if (stop_requested)
+            break;
     }
 
+    if (loop_mode && exit_code == 0 && !stop_requested)
+    {
+        if (loop_states.empty())
+        {
+            fprintf(stderr, "No supported scenarios to loop\n");
+            exit_code = -1;
+        }
+        else
+        {
+            exit_code = run_benchmark_loop(device_id, loop_states, duration);
+        }
+    }
+
+    // Cached Vulkan resources must be released before the device is destroyed.
+    loop_states.clear();
     ncnn::destroy_gpu_instance();
 
-    return 0;
+    return exit_code;
 }
