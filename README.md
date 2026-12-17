@@ -81,6 +81,7 @@ Available scenario names:
 - copy-h2d
 - copy-d2h
 - copy-d2d
+- global-read
 
 For the 6-bit scenarios, `fp6-matrix` means E2M3 and `bf6-matrix` means E3M2. OCP names both encodings FP6; `bf6` is used here as a convenient range-oriented counterpart to `fp6`.
 

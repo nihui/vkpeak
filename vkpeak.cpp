@@ -2700,6 +2700,112 @@ static double vkpeak(int device_id, int storage_type, int arithmetic_type, int p
     return max_gflops;
 }
 
+static const char glsl_global_read_data[] = R"(
+#version 450
+
+layout (constant_id = 0) const int loads = 1;
+layout (constant_id = 1) const int stride = 1;
+
+layout (binding = 0) readonly buffer a_blob { vec4 a_blob_data[]; };
+layout (binding = 1) writeonly buffer b_blob { float b_blob_data[]; };
+
+void main()
+{
+    const uint gx = gl_GlobalInvocationID.x;
+
+    vec4 sum = vec4(0.f);
+    for (int i = 0; i < loads; i++)
+        sum += a_blob_data[gx + i * stride];
+
+    b_blob_data[gx] = dot(sum, vec4(1.f));
+}
+)";
+
+static double vkpeak_global_read(int device_id)
+{
+    ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(device_id);
+    if (!vkdev)
+        return 0;
+
+    // Each invocation reads 32 vec4s and writes one scalar.
+    const int loads = 32;
+    const int local_size_x = 128;
+    const int floats_per_group = local_size_x * loads * 4;
+
+    // Vulkan guarantees a storage buffer range of at least 128 MiB.
+    const size_t buffer_mb = std::min((size_t)vkdev->get_heap_budget() / 8, (size_t)128);
+    const int group_count = buffer_mb * 1024 * 1024 / (floats_per_group * sizeof(float));
+    if (group_count == 0)
+        return 0;
+
+    const int count = group_count * floats_per_group;
+    ncnn::VkBlobAllocator allocator(vkdev);
+    ncnn::Option opt;
+    opt.use_vulkan_compute = true;
+
+    std::vector<ncnn::VkMat> bindings(2);
+    {
+        ncnn::Mat input(count);
+        if (input.empty())
+            return 0;
+
+        for (int i = 0; i < count; i++)
+            input[i] = (float)(i % 65521);
+
+        ncnn::VkStagingAllocator staging_allocator(vkdev);
+        ncnn::Option upload_opt = opt;
+        upload_opt.blob_vkallocator = &allocator;
+        upload_opt.staging_vkallocator = &staging_allocator;
+        ncnn::VkCompute cmd(vkdev);
+        cmd.record_clone(input, bindings[0], upload_opt);
+        if (bindings[0].empty() || cmd.submit_and_wait() != 0)
+            return 0;
+    }
+
+    bindings[1].create(group_count * local_size_x, sizeof(float), &allocator);
+    if (bindings[1].empty())
+        return 0;
+
+    std::vector<uint32_t> spirv;
+    if (ncnn::compile_spirv_module(glsl_global_read_data, sizeof(glsl_global_read_data) - 1, opt, spirv) != 0)
+        return 0;
+
+    ncnn::Pipeline pipeline(vkdev);
+    pipeline.set_local_size_xyz(local_size_x, 1, 1);
+    std::vector<ncnn::vk_specialization_type> specializations(2);
+    specializations[0].i = loads;
+    specializations[1].i = bindings[1].w;
+    if (pipeline.create(spirv.data(), spirv.size() * 4, specializations) != 0)
+        return 0;
+
+    double max_gbps = 0;
+    std::vector<ncnn::vk_constant_type> constants;
+
+    // Try both single dispatches and batches to amortize submission overhead.
+    const int batch_sizes[] = {1, 8};
+    for (int batch_size : batch_sizes)
+    {
+        const double bytes = (double)batch_size * count * sizeof(float);
+        const int cmd_loop = 32;
+        for (int i = 0; i <= cmd_loop; i++)
+        {
+            ncnn::VkCompute cmd(vkdev);
+            for (int j = 0; j < batch_size; j++)
+                cmd.record_pipeline(&pipeline, bindings, constants, bindings[1]);
+
+            double t0 = ncnn::get_current_time();
+            if (cmd.submit_and_wait() != 0)
+                return 0;
+
+            double time = ncnn::get_current_time() - t0;
+            if (i > 0 && time > 0)
+                max_gbps = std::max(max_gbps, bytes / time / 1000000);
+        }
+    }
+
+    return max_gbps;
+}
+
 static double vkpeak_copy(int device_id, int from_type, int to_type)
 {
     ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(device_id);
@@ -2942,6 +3048,13 @@ static std::string get_gpu_driver_info(int device_id)
     return std::string(p.driverName) + " / " + std::string(p.driverInfo);
 }
 
+enum benchmark_type_t
+{
+    BENCHMARK_COMPUTE,
+    BENCHMARK_COPY,
+    BENCHMARK_GLOBAL_READ
+};
+
 struct benchmark_scenario_t
 {
     const char* name;
@@ -2949,7 +3062,7 @@ struct benchmark_scenario_t
     int arg0;
     int arg1;
     int arg2;
-    bool is_copy;
+    benchmark_type_t type;
 };
 
 static std::vector<std::string> split_scenarios(const std::string& s)
@@ -3017,32 +3130,33 @@ int main(int argc, char** argv)
     //    256 = matrix
 
     const benchmark_scenario_t scenarios[] = {
-        {"fp32-scalar", "GFLOPS", 0, 0, 1, false},
-        {"fp32-vec4", "GFLOPS", 0, 0, 4, false},
-        {"fp16-scalar", "GFLOPS", 0, 1, 1, false},
-        {"fp16-vec4", "GFLOPS", 0, 1, 4, false},
-        {"fp16-matrix", "GFLOPS", 1, 1, 256, false},
-        {"fp64-scalar", "GFLOPS", 2, 2, 1, false},
-        {"fp64-vec4", "GFLOPS", 2, 2, 4, false},
-        {"int32-scalar", "GIOPS", 3, 3, 1, false},
-        {"int32-vec4", "GIOPS", 3, 3, 4, false},
-        {"int16-scalar", "GIOPS", 3, 4, 1, false},
-        {"int16-vec4", "GIOPS", 3, 4, 4, false},
-        {"int64-scalar", "GIOPS", 5, 5, 1, false},
-        {"int64-vec4", "GIOPS", 5, 5, 4, false},
-        {"int8-dotprod", "GIOPS", 3, 6, 4, false},
-        {"int8-matrix", "GIOPS", 3, 6, 256, false},
-        {"bf16-dotprod", "GFLOPS", 0, 7, 4, false},
-        {"bf16-matrix", "GFLOPS", 0, 7, 256, false},
-        {"fp8-matrix", "GFLOPS", 0, 8, 256, false},
-        {"bf8-matrix", "GFLOPS", 0, 9, 256, false},
-        {"fp6-matrix", "GFLOPS", 0, 10, 256, false},
-        {"bf6-matrix", "GFLOPS", 0, 11, 256, false},
-        {"fp4-matrix", "GFLOPS", 0, 12, 256, false},
-        {"copy-h2h", "GBPS", 0, 0, 0, true},
-        {"copy-h2d", "GBPS", 0, 1, 0, true},
-        {"copy-d2h", "GBPS", 1, 0, 0, true},
-        {"copy-d2d", "GBPS", 1, 1, 0, true},
+        {"fp32-scalar", "GFLOPS", 0, 0, 1, BENCHMARK_COMPUTE},
+        {"fp32-vec4", "GFLOPS", 0, 0, 4, BENCHMARK_COMPUTE},
+        {"fp16-scalar", "GFLOPS", 0, 1, 1, BENCHMARK_COMPUTE},
+        {"fp16-vec4", "GFLOPS", 0, 1, 4, BENCHMARK_COMPUTE},
+        {"fp16-matrix", "GFLOPS", 1, 1, 256, BENCHMARK_COMPUTE},
+        {"fp64-scalar", "GFLOPS", 2, 2, 1, BENCHMARK_COMPUTE},
+        {"fp64-vec4", "GFLOPS", 2, 2, 4, BENCHMARK_COMPUTE},
+        {"int32-scalar", "GIOPS", 3, 3, 1, BENCHMARK_COMPUTE},
+        {"int32-vec4", "GIOPS", 3, 3, 4, BENCHMARK_COMPUTE},
+        {"int16-scalar", "GIOPS", 3, 4, 1, BENCHMARK_COMPUTE},
+        {"int16-vec4", "GIOPS", 3, 4, 4, BENCHMARK_COMPUTE},
+        {"int64-scalar", "GIOPS", 5, 5, 1, BENCHMARK_COMPUTE},
+        {"int64-vec4", "GIOPS", 5, 5, 4, BENCHMARK_COMPUTE},
+        {"int8-dotprod", "GIOPS", 3, 6, 4, BENCHMARK_COMPUTE},
+        {"int8-matrix", "GIOPS", 3, 6, 256, BENCHMARK_COMPUTE},
+        {"bf16-dotprod", "GFLOPS", 0, 7, 4, BENCHMARK_COMPUTE},
+        {"bf16-matrix", "GFLOPS", 0, 7, 256, BENCHMARK_COMPUTE},
+        {"fp8-matrix", "GFLOPS", 0, 8, 256, BENCHMARK_COMPUTE},
+        {"bf8-matrix", "GFLOPS", 0, 9, 256, BENCHMARK_COMPUTE},
+        {"fp6-matrix", "GFLOPS", 0, 10, 256, BENCHMARK_COMPUTE},
+        {"bf6-matrix", "GFLOPS", 0, 11, 256, BENCHMARK_COMPUTE},
+        {"fp4-matrix", "GFLOPS", 0, 12, 256, BENCHMARK_COMPUTE},
+        {"copy-h2h", "GBPS", 0, 0, 0, BENCHMARK_COPY},
+        {"copy-h2d", "GBPS", 0, 1, 0, BENCHMARK_COPY},
+        {"copy-d2h", "GBPS", 1, 0, 0, BENCHMARK_COPY},
+        {"copy-d2d", "GBPS", 1, 1, 0, BENCHMARK_COPY},
+        {"global-read", "GBPS", 0, 0, 0, BENCHMARK_GLOBAL_READ},
     };
     const size_t scenario_count = sizeof(scenarios) / sizeof(scenarios[0]);
 
@@ -3177,7 +3291,14 @@ int main(int argc, char** argv)
         if (!selected_scenarios.empty() && selected_scenarios.count(scenario.name) == 0)
             continue;
 
-        const double score = scenario.is_copy ? vkpeak_copy(device_id, scenario.arg0, scenario.arg1) : vkpeak(device_id, scenario.arg0, scenario.arg1, scenario.arg2);
+        double score;
+        if (scenario.type == BENCHMARK_GLOBAL_READ)
+            score = vkpeak_global_read(device_id);
+        else if (scenario.type == BENCHMARK_COPY)
+            score = vkpeak_copy(device_id, scenario.arg0, scenario.arg1);
+        else
+            score = vkpeak(device_id, scenario.arg0, scenario.arg1, scenario.arg2);
+
         fprintf(stdout, "%-12s = %.2f %s\n", scenario.name, score, scenario.unit);
     }
 
